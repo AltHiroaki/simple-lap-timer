@@ -143,6 +143,11 @@ button:active {
 	color: white;
 }
 
+.controls .btn-control:disabled {
+	opacity: 0.4;
+	cursor: not-allowed;
+}
+
 #btn-start {
 	background-color: var(--color-btn-start);
 }
