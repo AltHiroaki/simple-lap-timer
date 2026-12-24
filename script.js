@@ -55,6 +55,13 @@ let segmentsData = [
  */
 let personalBestSplits = [];
 
+/**
+ * 計測中の区間と、比較に使う自己ベスト（リセット時点の写し）
+ * 計測の途中で設定が編集されても、表示中のテーブルとずれないようにする
+ */
+let runSegments = [];
+let runPersonalBest = null; // PBがない場合は null
+
 // タイマー関連の状態
 let timerState = {
 	startTime: 0,           // 計測開始時刻 (Unix Time)
@@ -254,13 +261,16 @@ function finishSetup() {
 	EL.TIMER_DISPLAY.textContent = "00:00:00.000";
 
 	// 比較対象の表示切り替え (PBがあればPB、なければTarget)
-	const hasPB = (personalBestSplits.length === segmentsData.length);
-	EL.COMPARISON.textContent = hasPB ? "比較: 自己ベスト (PB)" : "比較: 目標タイム (Target)";
+	runSegments = segmentsData.map(seg => ({ ...seg }));
+	runPersonalBest = (personalBestSplits.length === runSegments.length) ? [...personalBestSplits] : null;
+	EL.COMPARISON.textContent = runPersonalBest ? "比較: 自己ベスト (PB)" : "比較: 目標タイム (Target)";
+
+	setFinished(false);
 
 	// テーブル生成
 	EL.LAP_LIST_BODY.innerHTML = "";
 
-	segmentsData.forEach((seg, i) => {
+	runSegments.forEach((seg, i) => {
 		const row = document.createElement('tr');
 
 		// 1. 区間名
@@ -269,18 +279,8 @@ function finishSetup() {
 
 		// 2. 目標/Bestタイム (計算用基準値)
 		const colRef = document.createElement('td');
-		let refTimeMs = null;
-
-		if (hasPB) {
-			refTimeMs = personalBestSplits[i];
-		} else if (seg.target) {
-			// 文字列時間をミリ秒に変換
-			const parsed = parseTimeInput(seg.target);
-			if (parsed !== null) {
-				refTimeMs = Math.round(parsed * 1000);
-			}
-		}
-		colRef.textContent = refTimeMs ? formatTimeShort(refTimeMs) : "-";
+		const refTimeMs = getReferenceTime(i);
+		colRef.textContent = refTimeMs !== null ? formatTimeShort(refTimeMs) : "-";
 
 		// 3. タイム (空欄)
 		const colTime = document.createElement('td');
@@ -296,6 +296,24 @@ function finishSetup() {
 		row.appendChild(colDiff);
 		EL.LAP_LIST_BODY.appendChild(row);
 	});
+}
+
+/**
+ * 区間の比較対象タイムをミリ秒で返す (PBがあればPB、なければ目標)
+ * @returns {number|null} 比較対象がない場合は null
+ */
+function getReferenceTime(index) {
+	if (runPersonalBest) return runPersonalBest[index];
+	const parsed = parseTimeInput(runSegments[index].target);
+	return parsed === null ? null : Math.round(parsed * 1000);
+}
+
+/**
+ * 全区間の計測が終わったら、リセットするまで再開できないようにする
+ */
+function setFinished(finished) {
+	EL.BTN_START.disabled = finished;
+	EL.BTN_LAP.disabled = finished;
 }
 
 /**
@@ -339,6 +357,8 @@ function startTimer() {
 function stopTimer() {
 	if (!timerState.isRunning) return;
 
+	updateDisplay(); // 最後の画面更新から停止までの時間も含める
+
 	clearInterval(timerState.intervalId);
 	timerState.isRunning = false;
 }
@@ -354,16 +374,22 @@ function triggerLap() {
 	}
 
 	// まだ区間が残っている場合
-	if (timerState.currentSegmentIndex < segmentsData.length) {
-		// 現在のタイムを記録
-		recordSegmentTime(timerState.elapsedTime, timerState.currentSegmentIndex);
-		timerState.currentRunSplits.push(timerState.elapsedTime);
+	if (timerState.currentSegmentIndex < runSegments.length) {
+		// 押した瞬間のタイムを記録
+		updateDisplay();
+		const lapTime = timerState.elapsedTime;
+		recordSegmentTime(lapTime, timerState.currentSegmentIndex);
+		timerState.currentRunSplits.push(lapTime);
 
 		timerState.currentSegmentIndex++;
 
 		// 全区間終了チェック
-		if (timerState.currentSegmentIndex >= segmentsData.length) {
+		if (timerState.currentSegmentIndex >= runSegments.length) {
 			stopTimer();
+			// 停止までのわずかな差で、最後の区間と合計がずれないようにする
+			timerState.elapsedTime = lapTime;
+			EL.TIMER_DISPLAY.textContent = formatTime(lapTime);
+			setFinished(true);
 			checkAndSavePB();
 		} else {
 			highlightCurrentSegment();
@@ -408,21 +434,10 @@ function recordSegmentTime(timeMs, index) {
 	cellTime.textContent = formatTimeShort(timeMs);
 
 	// 比較対象(基準タイム)の取得
-	let refTimeMs = null;
-	const hasPB = (personalBestSplits.length === segmentsData.length);
-
-	if (hasPB) {
-		refTimeMs = personalBestSplits[index];
-	} else {
-		const targetStr = segmentsData[index].target;
-		const parsed = parseTimeInput(targetStr);
-		if (parsed !== null) {
-			refTimeMs = Math.round(parsed * 1000);
-		}
-	}
+	const refTimeMs = getReferenceTime(index);
 
 	// 差分の計算と表示
-	if (refTimeMs !== null && !isNaN(refTimeMs)) {
+	if (refTimeMs !== null) {
 		const diff = timeMs - refTimeMs;
 		const diffAbs = Math.abs(diff);
 		const sign = diff >= 0 ? "+" : "-";
@@ -443,9 +458,14 @@ function recordSegmentTime(timeMs, index) {
  * 自己ベスト(PB)更新チェック
  */
 function checkAndSavePB() {
-	const hasPB = (personalBestSplits.length === segmentsData.length);
+	if (runSegments.length !== segmentsData.length) {
+		alert("計測中に区間の数が変わったため、記録は保存していません。");
+		return;
+	}
+
+	const hasPB = (runPersonalBest !== null);
 	const currentTotal = timerState.currentRunSplits[timerState.currentRunSplits.length - 1];
-	const pbTotal = hasPB ? personalBestSplits[personalBestSplits.length - 1] : Infinity;
+	const pbTotal = hasPB ? runPersonalBest[runPersonalBest.length - 1] : Infinity;
 
 	if (currentTotal < pbTotal) {
 		if (hasPB) {
